@@ -31,7 +31,9 @@ macro "map env. prop [p]"
 
     // this one is for values of 0-inf
     function calc_filcol(fval, user_max_val, user_min_val, maxC, minC) {
-        return (((fval - user_min_val) / (user_max_val - user_min_val)) * (maxC - minC)) + minC
+        if (fval < user_min_val) fval = user_min_val;
+        if (fval > user_max_val) fval = user_max_val;
+        return round(((fval - user_min_val) / (user_max_val - user_min_val)) * (maxC - minC) + minC);
     }
 
     // global minC maxC values (range of in LUT) - might be overwritten locally
@@ -226,14 +228,17 @@ macro "map env. prop [p]"
         reds[0] = 255;
         greens[0] = 255;
         blues[0] = 255;
-
         setLut(reds, greens, blues);
-        // get an extra image with a calibration bar
-        run("Calibrate...", "function=[Straight Line] unit=[Gray Value] text1=[" + minC + " " + maxC + "] text2=[" + user_min_val + " " + user_max_val + "]");
+        
         // size of calib bar
         height = getHeight;
         zoom = floor(height / 999) + 1;
-        run("Calibration Bar...", "location=[Lower Left] fill=[White] label=Black number=5 decimal=2 font=10 zoom=" + zoom + " bold");
+
+        // get an extra image with a calibration bar
+        run("Calibrate...", "function=[Straight Line] unit=[Unit] text1=["+minC+" "+maxC+"] text2=["+d2s(user_min_val,6)+" "+d2s(user_max_val,6)+"]");
+        setMinAndMax(user_min_val, user_max_val);   // calibrated gv in order to prevent rounding of bar values
+        run("Calibration Bar...", "location=[Lower Left] fill=[White] label=Black number=5 decimal=2 font=10 zoom="+zoom+" bold");
+
         // set label
         setMetadata("Label", maptype);
         // reset batch mode
