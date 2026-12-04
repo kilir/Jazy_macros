@@ -22,10 +22,15 @@ macro "whatevera map [a]"
 // maxC-minC, e.g. 1-255 or 0-254
 // from values fval within the user supplied (or measured) 
 // range user_min_val, user_max_val				
-function calc_filcol(fval,user_max_val,user_min_val,maxC,minC) {
-	return (((fval-user_min_val)/(user_max_val-user_min_val))*(maxC-minC))+minC
-	}
+//function calc_filcol(fval,user_max_val,user_min_val,maxC,minC) {
+//	return (((fval-user_min_val)/(user_max_val-user_min_val))*(maxC-minC))+minC
+//	}
 
+function calc_filcol(fval, user_max_val, user_min_val, maxC, minC) {
+	if (fval < user_min_val) fval = user_min_val;
+	if (fval > user_max_val) fval = user_max_val;
+	return round(((fval - user_min_val) / (user_max_val - user_min_val)) * (maxC - minC) + minC);
+}
 
 	
 //adapted from ROI color coder
@@ -261,10 +266,13 @@ for (i=0; i<roiManager("count"); i++){
 		
         filcol = calc_filcol(fval,user_max_val,user_min_val,maxC,minC);
         //print(filcol);
-        setForegroundColor(filcol, filcol, filcol);
-    	//floodFill(xstart[i],ystart[i]);
-        roiManager("Fill");
+        //setForegroundColor(filcol, filcol, filcol);
+        //roiManager("Fill");
 
+		setColor(filcol);
+		roiManager("select", i);
+		fill();
+		
 	   // write out results
 	   setResult(maptype,i,fval);
        }
@@ -298,11 +306,16 @@ if (maxC < 255){
    maxC= maxC;
    }
    
+// calibrate values and calibration bar
 
-run("Calibrate...", "function=[Straight Line] unit=[Unit] text1=["+minC+" "+maxC+"] text2=["+user_min_val+" "+user_max_val+"]");
-height = getHeight;
+// size of the bar
+height = getHeight; //size of the bar
 zoom = floor(height/999)+1;
+
+run("Calibrate...", "function=[Straight Line] unit=[Unit] text1=["+minC+" "+maxC+"] text2=["+d2s(user_min_val,6)+" "+d2s(user_max_val,6)+"]");
+setMinAndMax(user_min_val, user_max_val);   // calibrated gv in order to prevent rounding of bar values
 run("Calibration Bar...", "location=[Lower Left] fill=[White] label=Black number=5 decimal=2 font=10 zoom="+zoom+" bold");
+
 //set label
 setMetadata("Label", maptype);
 //print(getTime()-t1);
