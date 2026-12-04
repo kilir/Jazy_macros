@@ -144,10 +144,13 @@ if (maxC < 255){
    print(user_min_val);
    print(user_max_val);
 
-run("Calibrate...", "function=[Straight Line] unit=[Unit] text1=["+minC+" "+maxC+"] text2=["+user_min_val+" "+user_max_val+"]");
-height = getHeight;
 zoom = floor(height/999)+1;
+height = getHeight;
+
+run("Calibrate...", "function=[Straight Line] unit=[Unit] text1=["+minC+" "+maxC+"] text2=["+d2s(user_min_val,6)+" "+d2s(user_max_val,6)+"]");
+setMinAndMax(user_min_val, user_max_val);   // calibrated gv in order to prevent rounding of bar values
 run("Calibration Bar...", "location=[Lower Left] fill=[White] label=Black number=5 decimal=2 font=10 zoom="+zoom+" bold");
+
 //set label
 setMetadata("Label", maptype);
 //print(getTime()-t1);
