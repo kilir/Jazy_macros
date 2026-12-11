@@ -285,7 +285,9 @@ getLut(reds, greens, blues);
 reds[0]=255;
 greens[0]=255;
 blues[0]=255;
-
+reds[255]=255;
+greens[255]=255;
+blues[255]=255;
 setLut(reds, greens, blues);
 rename(getTitle +maptype);
 //set label

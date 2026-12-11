@@ -1,4 +1,4 @@
-//Version 0.0.3a
+        //Version 0.0.3a
 //-----------------------------------------------------------------------------------------
 //-------------------------------plot-property from-results-----------------------------------
 //---------------------------------------------ImageJ--------------------------------------
@@ -114,17 +114,21 @@ for (i=0;i<n; i++){
 // clean up
 run("Select None");
 run("Remove Overlay");
+
 //set lut
 run(luttype);
+
 // set background and edge particles color
 getLut(reds, greens, blues);
 reds[0]=255;
 greens[0]=255;
 blues[0]=255;
+
 reds[255]=255;
 greens[255]=255;
 blues[255]=255;
 setLut(reds, greens, blues);
+
 rename(getTitle +maptype);
 //set label
 setMetadata("Label", maptype);
@@ -144,8 +148,10 @@ if (maxC < 255){
    print(user_min_val);
    print(user_max_val);
 
-zoom = floor(height/999)+1;
+   
+   
 height = getHeight;
+zoom = floor(height/999)+1;
 
 run("Calibrate...", "function=[Straight Line] unit=[Unit] text1=["+minC+" "+maxC+"] text2=["+d2s(user_min_val,6)+" "+d2s(user_max_val,6)+"]");
 setMinAndMax(user_min_val, user_max_val);   // calibrated gv in order to prevent rounding of bar values
