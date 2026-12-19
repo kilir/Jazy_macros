@@ -24,14 +24,11 @@ Jazy_map_from_results: 			grain property mapping from the result file. The user 
 Jazy_sparfor: 			surfor/paror/sparor implementation in imageJ, derives the projection function of boundary 
 				segments and plot a length weighted segment trend distribution (rose diagram)
 				and the characteristic shape
-						
-
-Jazy_XY_export_header:		produce input file with smoothed, interpolated coordinates of particles from a
-				binary image which can be used in programs such as paror, surfor, ishapes (fortran)
-				
+							
 				
 Jazy_error:			print out errors of volume estimates based on pixel counting of areas.
 
+Jazy_AST: 		Provide a (weighted) polar histogram and some statistical measures from the output of the structure tensor (i.e. orientationJ) using energy and coherency filering.				
 
 Legacy macros:
 
@@ -49,3 +46,5 @@ Jazy_Voronoi: 			spatial distribution analysis, based on grain contacts, plots
 						surface, grain area or frequency normalized results and the 
 						binomial distribution
  
+ Jazy_XY_export_header: (kept for historic reasons) produce input file with smoothed, interpolated coordinates of particles from a
+				binary image which can be used in programs such as paror, surfor, ishapes (fortran)
