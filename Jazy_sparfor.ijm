@@ -1,672 +1,1445 @@
 /*
-Version 0.0.1a
------------------------------------------------------------------------------------------
--------------------------surfor/paror implementation to imageJ---------------------------
----------------------------------------------ImageJ--------------------------------------
-Uses smooth outlines of particles and derives the projection function of boundary
-segments, a length weighted segment trend distribution (rose diagram) and the characteristic
-shape, particle projection function and rose diagrams for longest particle projection axes
-and the particle length normal to the shortest
-Original programs were develope by Renee Heilbronner, see:
+SURFOR / PAROR / SPAROR — ImageJ macro
+
+Processes the CURRENT image plane on a temporary duplicate.
+Source-image pixels are not modified.
+
+INPUT
+  An image with an existing threshold, or a binary mask with
+  explicitly selected foreground polarity.
+
+COORDINATE AND ANGLE CONVENTIONS
+  Image coordinates:       x rightward, y downward!
+  Analysis coordinates:    x rightward, y upward!
+
+  The conversion is made ONCE, before any measurements:
+      x =  pixelX * pixelWidth
+      y = -pixelY * pixelHeight
+
+  Calibration origins are omitted because translations do not affect
+  segment direction or projection widths.
+
+  Rose angles:
+      atan2(dy, dx), modulo PI.
+      Positive angles are counterclockwise on the displayed plot.
+
+  Projection functions:
+      Projection onto the x-axis of particles rotated ccw in image coordinates!
+      SURFOR: sum |dx*cos(alpha) - dy*sin(alpha)|.
+      PAROR: projection widths evaluated at direction -alpha.
+  Consequently, both functions use the same rotation convention.
+
+  
+STATISTICS
+    Length-weighted, unbinned doubled-angle moments.
+    Approximate particle-clustered delta-method confidence intervals.
+    Independent particles are assumed.
+
+  
+RESULTS TABLE
+    pAngle_surf: Rotation parameter for the SURFOR projection function, 0–180°.
+    pLength_surf: Total projected boundary-segment length, normalized to its maximum.
+    pAngle_par: Rotation parameter for the PAROR projection function, 0–180°.
+    pLength_par: Sum of particle projection widths, normalized to its maximum.
+    cShape_x: Centered, scaled characteristic-shape vertex x-coordinate; dimensionless.
+    cShape_y: Centered, scaled characteristic-shape vertex y-coordinate; dimensionless.
+    rose_x_surf: SURFOR rose drawing x-coordinate; dimensionless.
+    rose_y_surf: SURFOR rose drawing y-coordinate; dimensionless.
+    rho_surf: Normalized SURFOR rose radius; zero at drawing separators.
+    azi_surf: Signed angle of the SURFOR drawing point; zero placeholder at the origin.
+    rose_x_par: PAROR rose drawing x-coordinate; dimensionless.
+    rose_y_par: PAROR rose drawing y-coordinate; dimensionless.
+    rho_par: Normalized PAROR rose radius; zero at drawing separators.
+    azi_par: Signed angle of the PAROR drawing point; zero placeholder at the origin.
+    rose_x_spa: SPAROR rose drawing x-coordinate; dimensionless.
+    rose_y_spa: SPAROR rose drawing y-coordinate; dimensionless.
+    rho_spa: Normalized SPAROR rose radius; zero at drawing separators.
+    azi_spa: Signed angle of the SPAROR drawing point; zero placeholder at the origin.
+    binCenter_surf_deg: Center angle of each SURFOR direction bin.
+    binWeight_surf: Sum of boundary-segment lengths in each SURFOR bin.
+    binRelative_surf: SURFOR bin weight divided by the largest SURFOR bin weight.
+    binCenter_par_spa_deg: Center angle of each PAROR/SPAROR direction bin.
+    binWeight_par: Sum of particle maximum projection widths in each PAROR bin.
+    binRelative_par: PAROR bin weight divided by the largest PAROR bin weight.
+    binWeight_spa: Sum of perpendicular-to-minimum projection widths in each SPAROR bin.
+    binRelative_spa: SPAROR bin weight divided by the largest SPAROR bin weight.
+    axis_par_deg: Per-particle direction of the maximum sampled projection width.
+    axisWeight_par: Per-particle maximum sampled projection width.
+    axis_spa_deg: Per-particle direction perpendicular to the minimum sampled projection direction.
+    axisWeight_spa: Per-particle projection width along the SPAROR direction.
+    Stat_method: Statistics method: SURFOR, PAROR, or SPAROR.
+    Stat_particles: Number of positive-weight particles contributing to the statistics.
+    Stat_R: Length-weighted axial resultant length, 0–1; larger values indicate stronger second-moment alignment.
+    Stat_lambda_min: Smaller normalized orientation-tensor eigenvalue: (1 − R)/2.
+    Stat_lambda_max: Larger normalized orientation-tensor eigenvalue: (1 + R)/2.
+    Stat_mean_deg: Unbinned, length-weighted mean axial direction.
+    Stat_CI95_halfwidth_deg: Approximate particle-clustered 95% confidence-interval half-width around the mean axis.
+    Stat_SE_deg: Approximate particle-clustered standard error of the mean axis.
+    
+    // only in the logs:
+    cShape_ortho_asymmetry: [0;100] Estimated fraction of cShape area outside its best reflection. A perfectly orthorhombic shape would be 0%. No shape can be larger 50%. Realistically, measures are usually < 10%.
+    cShape_mirror_axis_deg: Best-fitting mirror-axis direction, modulo 90°. The perpendicular partner is this direction + 90°.
+
+REFERENCES
+Original surfor/paror programs were developed by Renee Heilbronner, see:
 Panozzo, R., 1983. Two-dimensional analysis of shape fabric using projections of digitized
                    lines in a plane. Tectonophysics, 95: 279-294.
 Panozzo R., 1984.  Two-dimensional strain from the orientation of lines in a plane. J Struct
                    Geol 6:215–221
-
-Convention: we rotate particles ccw or the coordinate system cw
-
-TODO:
-- extract b/a
-- write output automatically to file
-- predefined bins positions are actually bad, better to determine bin positions based on
-  angular frequencies i.e. estimate maximum first and center bins around it
-- use wrapped Gaussian to estimate density from rose plots
 */
 
-macro "sparfor"
-{
-    // a) get xy cords
+macro "sparfor [S]" {
+
+    // ============================================================
+    // 1. input and settings
+    // ============================================================
+
+    if (nImages == 0)
+        exit("Open a thresholded image or binary mask first.");
+
+    if (bitDepth == 24)
+        exit("Use a grayscale thresholded image or binary mask, not RGB.");
+
+    sourceID = getImageID();
+    sourceTitle = getTitle();
+
+    getThreshold(thresholdLow, thresholdHigh);
+    hasThreshold = thresholdLow != -1;
+    binaryInput = is("binary");
+
+    if (!hasThreshold && !binaryInput)
+        exit(
+            "The image has no threshold and is not binary.\n" +
+            "Set the particle threshold, then run the macro again."
+        );
+
+    Dialog.create("SURFOR / PAROR / SPAROR");
+    Dialog.addMessage(
+        "Processes the current image plane only.\n" +
+        "Existing thresholds take precedence over binary-mask polarity.\n" +
+        "Analysis angles use x rightward and y upward."
+    );
+    Dialog.addNumber("Outline interpolation interval (pixels):", 3);
+    Dialog.addNumber("PAROR/SPAROR angular step (degrees):", 3);
+    Dialog.addNumber("SURFOR angular bin width (degrees):", 3);
+    Dialog.addNumber("Minimum particle area (pixel squared):", 30);
+    Dialog.addCheckbox("Exclude particles touching image edges", true);
+    Dialog.addCheckbox(
+        "Binary mask without threshold: particles are white",
+        true
+    );
+    Dialog.show();
+
+    codist = Dialog.getNumber();
+    binwp = Dialog.getNumber();
+    binw = Dialog.getNumber();
+    minAreaPixels = Dialog.getNumber();
+    excludeEdges = Dialog.getCheckbox();
+    whiteParticles = Dialog.getCheckbox();
+
+    if (isNaN(codist) || codist <= 0)
+        exit("Outline interpolation interval must be positive.");
+
+    if (isNaN(minAreaPixels) || minAreaPixels < 0)
+        exit("Minimum particle area must be zero or positive.");
+
+    nbinsp = checkedHalfCircleBins(binwp);
+    nbins = checkedHalfCircleBins(binw);
+
+    if (nbinsp < 2 || nbins < 2)
+        exit("Use at least two angular samples over 180 degrees.");
+
+    deltap = newArray(nbinsp);
+    deltas = newArray(nbins);
+
+    for (j = 0; j < nbinsp; j++)
+        deltap[j] = j * PI / nbinsp;
+
+    for (j = 0; j < nbins; j++)
+        deltas[j] = j * PI / nbins;
+
+    // ============================================================
+    // 2. working copy and particle detection
+    // ============================================================
+
+    selectImage(sourceID);
     run("Select None");
 
-    // showMessage("Information" ,"Image will be scaled to pixels. If the macro fails, choose a smaller discard size.");
-    // run("Set Scale...", "distance=0 known=0 pixel=1 unit=pixel");
+    // No "duplicate" option: copy the current plane, not the stack.
+    run("Duplicate...", "title=Sparfor_work");
+    workID = getImageID();
 
-    var codist = "3";
-    {
-        Dialog.create("coordinate distance");
-        Dialog.addMessage("Enter minimal pixel distance for smoothing:");
-        Dialog.addNumber("Distance:", codist);
-        Dialog.show();
-        codist = Dialog.getNumber();
+    if (hasThreshold) {
+        setThreshold(thresholdLow, thresholdHigh);
+    } else {
+        if (whiteParticles)
+            setThreshold(255, 255);
+        else
+            setThreshold(0, 0);
     }
 
-    // ask for steps of paror
-    Dialog.create("Angular binning for (s)paror");
-    Dialog.addMessage("Width of bins for paror in degree:");
-    Dialog.addNumber(" ", 3);
-    Dialog.show;
-    binwp = Dialog.getNumber();
-    nbinsp = 180 / binwp;
+    getPixelSize(lengthUnit, pixelWidth, pixelHeight, pixelDepth);
 
-    //  get array of angles for paror from binwidth for angles
-    deltap = Array.getSequence(nbinsp);
-    for (i = 0; i < deltap.length; i++) {
-        deltap[i] = deltap[i] * binwp / 180 * PI;
-    }
+    if (isNaN(pixelWidth) || isNaN(pixelHeight) ||
+        pixelWidth <= 0 || pixelHeight <= 0)
+        stopSparfor(workID, sourceID, "Invalid spatial calibration.");
 
-    // as for surfor angles
-    Dialog.create("angular binning for surfor");
-    Dialog.addMessage("Width of bins for surfor in degree:");
-    Dialog.addNumber(" ", 3);
-    Dialog.show;
-    binw = Dialog.getNumber();
-    nbins = 180 / binw;
+    minAreaScaled = minAreaPixels * pixelWidth * pixelHeight;
 
-    //  get array of angles for surfor from binwidth for angles
-    deltas = Array.getSequence(nbins);
-    for (i = 0; i < deltas.length; i++) {
-        deltas[i] = deltas[i] * binw / 180 * PI;
-    }
+    // No inverted measurement Y; the coordinate conversion below
+    // is the single explicit source of the analysis convention.
+    run("Set Measurements...", "area perimeter redirect=None decimal=6");
 
-    // minimal particle to evaluate as a function of  smoothing distance between particles
-    discard_size = 10 * codist; // codist;
-    toScaled(discard_size);
+    particleOptions =
+        "size=" + d2s(minAreaScaled, 12) +
+        "-Infinity circularity=0.00-1.00" +
+        " show=Nothing display clear record";
 
-    //-----------------------------------------------------------------------------------------
-    // start doing something
-    //-----------------------------------------------------------------------------------------
-    run("Set Measurements...", "area perimeter invert decimal=3"); // do we need to get rid of invert here?
-    run("Analyze Particles...", "minimum=" + discard_size + " maximum=999999 bins=20 show=Nothing exclude clear record");
+    if (excludeEdges)
+        particleOptions = particleOptions + " exclude";
+
+    run("Analyze Particles...", particleOptions);
+
     nPart = nResults;
 
-    autoUpdate(false);
-    setBatchMode(true);
-    setForegroundColor(192, 192, 192);
-    resultsX = newArray(1); // write final array
-    resultsY = newArray(1);
+    if (nPart == 0)
+        stopSparfor(
+            workID, sourceID,
+            "No particles passed the detection settings.\n\n" +
+            "Minimum area: " + minAreaPixels + " pixel squared.\n" +
+            "Check threshold/foreground polarity and edge exclusion.\n" +
+            "Source-image pixels have not been modified."
+        );
 
-    totalPlength = newArray(deltap.length); // sum of pLength for each particle
-    maxPLPart = newArray(nPart); // max projection lengths for rose diagram
-    maxdeltapPL = newArray(nPart); // angle corresponding to maxPLPart
-    sparPL = newArray(nPart); // perpendicular projection length
-    spardeltaPL = newArray(nPart); // corresponding angle
-    c = 0; // a counter for valid particles
+    startX = newArray(nPart);
+    startY = newArray(nPart);
+
     for (i = 0; i < nPart; i++) {
-        XX = getResult('XStart', i);
-        YY = getResult('YStart', i);
-        doWand(XX, YY);
+
+        startX[i] = getResult("XStart", i);
+        startY[i] = getResult("YStart", i);
+
+        if (isNaN(startX[i]) || isNaN(startY[i]))
+            stopSparfor(
+                workID, sourceID,
+                "Analyze Particles did not provide valid XStart/YStart.\n" +
+                "The Record starts option is required."
+            );
+    }
+
+    print("");
+    print("SURFOR / PAROR / SPAROR");
+    print("Source: " + sourceTitle);
+    print("Detected particles: " + nPart);
+    print("Minimum area: " + minAreaPixels + " pixel squared");
+    print("Length unit: " + lengthUnit);
+    print("Analysis coordinates: x rightward, y upward.");
+    print("Rose angles: counterclockwise from +x, modulo 180 degrees.");
+    print("Projection onto x-axis: rotation of particle ccw.");
+
+    // ============================================================
+    // 3. accumulators
+    // ============================================================
+
+    totalPlength = newArray(nbinsp);
+    xproj = newArray(nbins);
+    histSUR = newArray(nbins);
+
+    maxPLPart = newArray(nPart);
+    maxdeltapPL = newArray(nPart);
+    sparPL = newArray(nPart);
+    spardeltaPL = newArray(nPart);
+
+    surfC = newArray(nPart);
+    surfS = newArray(nPart);
+    surfW = newArray(nPart);
+
+    cosDeltaSUR = newArray(nbins);
+    sinDeltaSUR = newArray(nbins);
+
+    for (j = 0; j < nbins; j++) {
+        cosDeltaSUR[j] = cos(deltas[j]);
+        sinDeltaSUR[j] = sin(deltas[j]);
+    }
+
+    c = 0;
+    tiedMaxParticles = 0;
+    tiedMinParticles = 0;
+
+    // ============================================================
+    // 4. particle measurements
+    // ============================================================
+
+    setBatchMode(true);
+
+    for (i = 0; i < nPart; i++) {
+
+        selectImage(workID);
+        run("Select None");
+
+        // Starts remain in original IMAGE coordinates.
+        doWand(startX[i], startY[i]);
+
+        if (selectionType() == -1)
+            stopSparfor(
+                workID, sourceID,
+                "Could not trace particle " + (i + 1) + "."
+            );
+
         run("Interpolate", "interval=" + codist + " smooth adjust");
         getSelectionCoordinates(x, y);
-        toScaled(x, y);
-        xtemp = Array.concat(x, x[0], 0);
-        ytemp = Array.concat(y, y[0], 0);
-        floodFill(XX, YY);
-        resultsX = Array.concat(resultsX, xtemp);
-        resultsY = Array.concat(resultsY, ytemp);
 
-        // ------------------------------------------------------
-        // PAROR/SPAROR
-        // rotate coordiantes from temp array
-        pLengthx = newArray(deltap.length); // array for the projection lengths of each particle
-        for (j = 0; j < deltap.length; j++) { // iterate through angles, should return an array of projection length
-            x_rot = newArray(x.length);
-            for (k = 0; k < x.length; k++) { // rotate all coordiantes
-                x_rot[k] = cos(deltap[j]) * x[k] + sin(deltap[j]) * y[k];
-                // y_rot[k] = -sin(omega[j])*x[k] + cos(omega[j])*y[k]; // we just need the x-ccordinates
-            }
-            // find the projection lengthes against x-axis
-            // Array.getStatistics(x_rot, min, max)
-            id_max = Array.findMaxima(x_rot, 0, 2);
-            id_min = Array.findMinima(x_rot, 0, 2);
-            if (id_max.length != 0 || id_min.length != 0) {
-                id_max = id_max[0];
-                id_min = id_min[0];
-                pLengthx[j] = x_rot[id_max] - x_rot[id_min];
+        if (x.length < 3)
+            stopSparfor(
+                workID, sourceID,
+                "Particle " + (i + 1) +
+                " has fewer than three outline vertices.\n" +
+                "Try a smaller interpolation interval."
+            );
+
+        // IMPORTANT: convert IMAGE coordinates to ANALYSIS coordinates.
+        // Apply this once only. All downstream quantities use these x,y.
+        for (k = 0; k < x.length; k++) {
+            x[k] =  x[k] * pixelWidth;
+            y[k] = -y[k] * pixelHeight;
+        }
+
+        // --------------------------------------------------------
+        // SURFOR
+        // --------------------------------------------------------
+
+        for (seg = 0; seg < x.length; seg++) {
+
+            nextSeg = (seg + 1) % x.length;
+
+            segDX = x[nextSeg] - x[seg];
+            segDY = y[nextSeg] - y[seg];
+
+            segLength = sqrt(segDX * segDX + segDY * segDY);
+
+            if (segLength > 0) {
+
+                segAngle = atan2(segDY, segDX);
+
+                surfC[i] = surfC[i] +
+                    segLength * cos(2 * segAngle);
+
+                surfS[i] = surfS[i] +
+                    segLength * sin(2 * segAngle);
+
+                surfW[i] = surfW[i] + segLength;
+
+                binpos = axialBin(segAngle, nbins);
+                histSUR[binpos] = histSUR[binpos] + segLength;
+
+                // Rotation alpha:
+                // x' = x*cos(alpha) - y*sin(alpha).
+                // Equivalent to length*|cos(segAngle + alpha)|.
+                for (j = 0; j < nbins; j++) {
+                    xproj[j] = xproj[j] +
+                        abs(
+                            segDX * cosDeltaSUR[j] -
+                            segDY * sinDeltaSUR[j]
+                        );
+                }
             }
         }
-        // find the maximum projection length and also angle to write to rose diagram
-        maxPLPartid = Array.findMaxima(pLengthx, 0, 2);
-        if (maxPLPartid.length != 0) {
-            maxPLPartid = maxPLPartid[0]; // id of maximum
-            maxPLPart[c] = pLengthx[maxPLPartid]; // one length for each particle for rose //___________
-            maxdeltapPL[c] = deltap[maxPLPartid]; // one angle for each particle for rose //___________
 
-            // perp to min projection length
-            minPLPartid = Array.findMinima(pLengthx, 0, 2);
-            minPLPartid = minPLPartid[0]; // id of minimum
-            // 90 degree correspond to half length deltaP in id
-            hD = floor(deltap.length / 2);
-            iddelta = minPLPartid + hD;
-            if (iddelta > deltap.length) {
-                iddelta = minPLPartid - hD;
+        // --------------------------------------------------------
+        // PAROR: widths along ANALYSIS direction axes
+        // --------------------------------------------------------
+
+        pLengthx = newArray(nbinsp);
+
+        for (j = 0; j < nbinsp; j++)
+            pLengthx[j] = projectionWidth(x, y, deltap[j]);
+
+        maxPLPartid = 0;
+        minPLPartid = 0;
+
+        for (j = 1; j < nbinsp; j++) {
+
+            if (pLengthx[j] > pLengthx[maxPLPartid])
+                maxPLPartid = j;
+
+            if (pLengthx[j] < pLengthx[minPLPartid])
+                minPLPartid = j;
+        }
+
+        maxWidth = pLengthx[maxPLPartid];
+        minWidth = pLengthx[minPLPartid];
+
+        if (isNaN(maxWidth))
+            stopSparfor(
+                workID, sourceID,
+                "Invalid projection width for particle " + (i + 1) + "."
+            );
+
+        if (maxWidth > 0) {
+
+            maxPLPart[c] = maxWidth;
+            maxdeltapPL[c] = deltap[maxPLPartid];
+
+            // SPAROR: perpendicular to the sampled minimum direction.
+            perpAngle = wrapAxial(deltap[minPLPartid] + PI / 2);
+
+            sparPL[c] = projectionWidth(x, y, perpAngle);
+            spardeltaPL[c] = perpAngle;
+
+            maxTies = 0;
+            minTies = 0;
+            tieTolerance = 1e-10 * maxWidth;
+
+            for (j = 0; j < nbinsp; j++) {
+
+                if (abs(pLengthx[j] - maxWidth) <= tieTolerance)
+                    maxTies++;
+
+                if (abs(pLengthx[j] - minWidth) <= tieTolerance)
+                    minTies++;
             }
 
-            sparPL[c] = pLengthx[iddelta - 1]; // used for rose  ; -1 because  indexing starts at 0 //___________
-            spardeltaPL[c] = deltap[iddelta - 1]; // used for rose  ; -1 because  indexing starts at 0 //___________
-            c = c + 1; // count up
+            if (maxTies > 1)
+                tiedMaxParticles++;
+
+            if (minTies > 1)
+                tiedMinParticles++;
+
+            c++;
         }
-        // now sum up all projection functions for each angle sparPL spardeltaPL
-        // used for paror plot
-        for (j = 0; j < deltap.length; j++) {
+
+        for (j = 0; j < nbinsp; j++)
             totalPlength[j] = totalPlength[j] + pLengthx[j];
-        }
-    } // end of measuring loop
-    // check for new length of nPart
-    nPart = maxPLPart.length;
-    // get rid of empty lines in maxPLPart maxdeltapPL ...
 
-    run("Select None");
-    setForegroundColor(255, 255, 255);
-    setBackgroundColor(0, 0, 0);
-    //--------------------------------------------------------
-    // SURFOR
-
-    // b) get array of segment lengths
-    // get dx = xi+1 - xi
-    // get dy = yi+1 - yi
-    // unless separator
-    dx = newArray(resultsX.length - 2 * nPart - 1); // numbers of separator: 1+2*n*particles
-    dy = newArray(dx.length);
-    counter = 0;
-    for (i = 1; i < resultsX.length; i++) {
-        if (resultsX[i - 1] != 0 && resultsX[i] != 0) {
-            dx[counter] = resultsX[i] - resultsX[i - 1];
-            dy[counter] = resultsY[i] - resultsY[i - 1];
-            counter = counter + 1;
-        }
-    }
-    // get array of segment directions theta and length d
-    // used for the rose diagram
-    // sqrt(dy^2 + dx^2)
-    // tan(dy/dx) / dow we care on signs? atan will do range -pi/2 - pi/2
-    d = newArray(dx.length);
-    theta = newArray(d.length);
-    for (i = 0; i < d.length; i++) {
-        d[i] = sqrt(pow(dx[i], 2) + pow(dy[i], 2));
-        theta[i] = atan(dy[i] / dx[i]);
+        showProgress(i + 1, nPart);
     }
 
-    // add to each theta the deltas (from 0-pi) and calc cos((theta+deltas)*d) = xproj and sum for each deltas
-    xproj = newArray(deltas.length); // result of projections length for each deltas (bin) angle
-    for (i = 0; i < xproj.length; i++) { // for each deltas
-        xprojsum = 0;
-        for (j = 0; j < d.length; j++) { // for each segment
-            xprojsum = xprojsum + abs(cos(theta[j] + deltas[i]) * d[j]);
-        }
-        xproj[i] = xprojsum;
-    }
-
-    //------------------------------------------------------------
-    // plotting section
-    //------------------------------------------------------------
-    // for paror use for the
-    // projection function
-    // -> totalPlength and deltap
-    // for the paror rose diagram
-    // -> maxPLPart and  maxdeltapPL
-    // for the sparor rose diagram
-    // -> sparPL and spardeltaPL
-
-    // normalize to 1 surfor projections
-    Array.getStatistics(xproj, min, max);
-    for (i = 0; i < xproj.length; i++) {
-        xproj[i] = xproj[i] / max;
-    }
-
-    // normalize to 1 paror projection
-    Array.getStatistics(totalPlength, min, max);
-    for (i = 0; i < totalPlength.length; i++) {
-        totalPlength[i] = totalPlength[i] / max;
-    }
-
-    //------------------------------------------------------------
-    // f) plot proj functions surfor
-    xproj_plot = Array.concat(xproj, xproj[0]);
-    deltas_plot = Array.concat(deltas, PI);
-    for (i = 0; i < deltas_plot.length; i++) {
-        deltas_plot[i] = deltas_plot[i] * 180 / PI;
-    }
-    autoUpdate(true);
+    selectImage(workID);
+    close();
+    selectImage(sourceID);
     setBatchMode(false);
 
-    Plot.create("segment_projection_function", "angle", "p-length");
+    nAxes = c;
+
+    if (nAxes == 0)
+        exit(
+            "Particles were detected, but their outlines produced " +
+            "no positive projection widths."
+        );
+
+    maxPLPart = Array.slice(maxPLPart, 0, nAxes);
+    maxdeltapPL = Array.slice(maxdeltapPL, 0, nAxes);
+    sparPL = Array.slice(sparPL, 0, nAxes);
+    spardeltaPL = Array.slice(spardeltaPL, 0, nAxes);
+
+    print("Recorded particle axes: " + nAxes);
+
+    if (tiedMaxParticles > 0 || tiedMinParticles > 0) {
+        print(
+            "Caution: tied sampled extrema in " +
+            tiedMaxParticles + " maximum-width and " +
+            tiedMinParticles + " minimum-width searches."
+        );
+        print(
+            "First tied direction retained; symmetric particles " +
+            "may not have a uniquely defined axis."
+        );
+    }
+
+    // ============================================================
+    // 5. unbinned statistics, in the same corrected coordinates
+    // ============================================================
+
+    ciSUR = axialClusterCI(surfC, surfS, surfW);
+    ciPAR = axialObservationCI(maxdeltapPL, maxPLPart);
+    ciSPA = axialObservationCI(spardeltaPL, sparPL);
+
+    printAxialCI("SURFOR", ciSUR);
+    printAxialCI("PAROR", ciPAR);
+    printAxialCI("SPAROR", ciSPA);
+
+    // ============================================================
+    // 6. PAROR / SPAROR histograms
+    // ============================================================
+
+    histPAR = newArray(nbinsp);
+    histSPA = newArray(nbinsp);
+
+    for (i = 0; i < nAxes; i++) {
+
+        binpos = axialBin(maxdeltapPL[i], nbinsp);
+        histPAR[binpos] = histPAR[binpos] + maxPLPart[i];
+
+        binpos = axialBin(spardeltaPL[i], nbinsp);
+        histSPA[binpos] = histSPA[binpos] + sparPL[i];
+    }
+
+    rosed = normalizePeak(histSUR, "SURFOR histogram");
+    rosedPAR = normalizePeak(histPAR, "PAROR histogram");
+    rosedSPA = normalizePeak(histSPA, "SPAROR histogram");
+
+    xproj = normalizePeak(xproj, "SURFOR projection function");
+    totalPlength = normalizePeak(
+        totalPlength, "PAROR projection function"
+    );
+
+    // ============================================================
+    // 7. Projection functions
+    // ============================================================
+
+    xproj_plot = newArray(nbins + 1);
+    deltas_plot = newArray(nbins + 1);
+
+    for (j = 0; j <= nbins; j++) {
+        deltas_plot[j] = j * 180 / nbins;
+        xproj_plot[j] = xproj[j % nbins];
+    }
+
+    Plot.create(
+        "segment_projection_function",
+        "rotation parameter (degrees)",
+        "relative projection length"
+    );
     Plot.setFrameSize(512, 512);
     Plot.setLimits(0, 180, 0, 1);
     Plot.setColor("black");
     Plot.setLineWidth(2);
     Plot.add("line", deltas_plot, xproj_plot);
     Plot.show();
-    // Plot.showValues();
 
-    //------------------------------------------------------------
-    // f) plot projetion functions paror
-    paror_plot = Array.concat(totalPlength, totalPlength[0]);
-    deltap_plot = Array.concat(deltap, PI);
-    // reverse order (this needs to be done better)
-    paror_plot = Array.reverse(paror_plot);
-    for (i = 0; i < deltap_plot.length; i++) {
-        deltap_plot[i] = deltap_plot[i] * 180 / PI;
+    // totalPlength is indexed by direction phi.
+    // For rotation alpha, evaluate at phi = -alpha modulo PI.
+    // This matches the SURFOR formula above.
+    paror_plot = newArray(nbinsp + 1);
+    deltap_plot = newArray(nbinsp + 1);
+
+    for (j = 0; j <= nbinsp; j++) {
+        deltap_plot[j] = j * 180 / nbinsp;
+        reverseIndex = (nbinsp - j) % nbinsp;
+        paror_plot[j] = totalPlength[reverseIndex];
     }
-    autoUpdate(true);
-    setBatchMode(false);
 
-    Plot.create("particle_projection_function", "angle", "p-length");
+    Plot.create(
+        "particle_projection_function",
+        "rotation parameter (degrees)",
+        "relative projection length"
+    );
     Plot.setFrameSize(512, 512);
     Plot.setLimits(0, 180, 0, 1);
     Plot.setColor("black");
     Plot.setLineWidth(2);
     Plot.add("line", deltap_plot, paror_plot);
     Plot.show();
-    // Plot.showValues();
 
-    //----------------------------------------------------------------
-    // f) rose diagram SURFOR (using d and theta)
-    // make bins go from 0 to PI
-    deltas_bins = Array.concat(deltas, PI);
-    // make theta be in the range 0-pi - no mod() available
-    //
-    for (i = 0; i < theta.length; i++) {
-        while (theta[i] < 0) {
-            theta[i] = theta[i] + PI;
-        }
-        while (theta[i] > PI) {
-            theta[i] = theta[i] - PI;
-        }
-    }
-    // find the correct bin and add the length of segments
-    rosed = newArray(nbins);
-    for (i = 0; i < d.length; i++) {
-        c = 0;
-        for (j = 0; j < deltas_bins.length - 1; j++) {
-            if (theta[i] > deltas_bins[j] && theta[i] < deltas_bins[j + 1]) {
-                binpos = j;
-            }
-        }
-        rosed[binpos] = rosed[binpos] + d[binpos];
-    }
+    // ============================================================
+    // 8. rose plots
+    // ============================================================
 
-    // normalize to 1
-    Array.getStatistics(rosed, min, max);
-    for (i = 0; i < rosed.length; i++) {
-        rosed[i] = rosed[i] / max;
-    }
+    // No additional reflection here:
+    // angles already use x rightward and y upward.
+    xp0 = roseCoordinates(rosed, 0);
+    yp0 = roseCoordinates(rosed, 1);
 
-    // plot rose diagram ->convert to x,y coords
-    // get binscenter
-    bincenter = Array.copy(deltas);
-    for (i = 0; i < bincenter.length; i++) {
-        bincenter[i] = bincenter[i] + (binw / 180 * PI / 2);
-    }
-    // get coords
-    xp = newArray(rosed.length);
-    yp = newArray(rosed.length);
-    for (i = 0; i < rosed.length; i++) {
-        yp[i] = rosed[i] * sin(bincenter[i]);
-        xp[i] = rosed[i] * cos(bincenter[i]);
-    }
-    // add zeros
-    xp0 = newArray(2 * xp.length);
-    yp0 = newArray(2 * xp.length);
+    xp0PAR = roseCoordinates(rosedPAR, 0);
+    yp0PAR = roseCoordinates(rosedPAR, 1);
 
-    c = 0;
-    for (i = 0; i < xp0.length; i += 2) { // every 2nd entry
-        xp0[i] = xp[c];
-        yp0[i] = yp[c];
-        c = c + 1;
-    }
-    xp0mir = Array.copy(xp0);
-    yp0mir = Array.copy(yp0);
+    xp0SPA = roseCoordinates(rosedSPA, 0);
+    yp0SPA = roseCoordinates(rosedSPA, 1);
 
-    // mirror because nicer
-    for (i = 0; i < xp0mir.length; i++) { // every 2nd entry
-        xp0mir[i] = xp0mir[i] * -1;
-        yp0mir[i] = yp0mir[i] * -1;
+    showRose(
+        "SURFOR rose diagram (length weighted)",
+        xp0, yp0, ciSUR
+    );
+
+    showRose(
+        "PAROR rose diagram (length weighted)",
+        xp0PAR, yp0PAR, ciPAR
+    );
+
+    showRose(
+        "SPAROR rose diagram (length weighted)",
+        xp0SPA, yp0SPA, ciSPA
+    );
+
+    // ============================================================
+    // 9. characteristic shape, using corrected SURFOR directions 
+    // ============================================================
+
+    xcsh = newArray(2 * nbins + 1);
+    ycsh = newArray(2 * nbins + 1);
+
+    for (j = 0; j < 2 * nbins; j++) {
+
+        b = j % nbins;
+        angle = (b + 0.5) * PI / nbins;
+
+        directionSign = 1;
+        if (j >= nbins)
+            directionSign = -1;
+
+        xcsh[j + 1] = xcsh[j] +
+            directionSign * rosed[b] * cos(angle);
+
+        ycsh[j + 1] = ycsh[j] +
+            directionSign * rosed[b] * sin(angle);
     }
 
-    xp0 = Array.concat(xp0, xp0mir);
-    yp0 = Array.concat(yp0, yp0mir);
+    xcsh[2 * nbins] = xcsh[0];
+    ycsh[2 * nbins] = ycsh[0];
 
-    // ---------------------------------
-    // a circle for plotting
-    az = Array.getSequence(359);
-    az_x = newArray(az.length);
-    az_y = newArray(az.length);
-    for (i = 0; i < az.length; i++) {
-        az_x[i] = cos(az[i] / 180 * PI);
-        az_y[i] = sin(az[i] / 180 * PI);
+    Array.getStatistics(xcsh, xmin, xmax);
+    Array.getStatistics(ycsh, ymin, ymax);
+
+    centerX = 0.5 * (xmin + xmax);
+    centerY = 0.5 * (ymin + ymax);
+
+    shapeScale = maxOf(
+        0.5 * (xmax - xmin),
+        0.5 * (ymax - ymin)
+    );
+
+    if (shapeScale <= 0)
+        exit("The characteristic shape has zero extent.");
+
+    for (j = 0; j < xcsh.length; j++) {
+        xcsh[j] = (xcsh[j] - centerX) / shapeScale;
+        ycsh[j] = (ycsh[j] - centerY) / shapeScale;
     }
-    //---------------------------------------------
-
-    //
-    Plot.create("surface segments rose diagram (length weighted)", "", "");
-    Plot.setFrameSize(512, 512);
-    Plot.setLimits(-1, 1, -1, 1);
-    Plot.setColor("black");
-    Plot.setLineWidth(2);
-    Plot.add("line", xp0, yp0);
-    Plot.setXYLabels("", "");
-    Plot.setFormatFlags("0");
-    Plot.setFontSize(0.0);
-    Plot.setAxisLabelSize(12.0, "plain");
-    Plot.add("line", az_x, az_y);
-    // Plot.setColor("red");
-    // Plot.setLineWidth(2);
-    // Plot.add("Cross",newArray(evarray_surfor[1]),newArray(evarray_surfor[2]));
-    Plot.show();
-
-    //-----------------------------------------------------------------
-    // characteristic shape SURFOR
-    // cshape sum up coordinates from rose diagram (recenter?)
-    // TODO: close outline
-
-    xsum = newArray(xp0.length);
-    ysum = newArray(yp0.length);
-    xsum[0] = xp0[0];
-    ysum[0] = yp0[0];
-
-    for (i = 1; i < xsum.length; i++) {
-        xsum[i] = xsum[i - 1] + xp0[i];
-        ysum[i] = ysum[i - 1] + yp0[i];
-    }
-
-    // xy = xy./max([max(xy(:,1)) max(xy(:,2))]);
-    Array.getStatistics(xsum, min, max);
-    xmax = max;
-    Array.getStatistics(ysum, min, max);
-    ymax = max;
-    maxAx = newArray(xmax, ymax);
-    Array.getStatistics(maxAx, min, max);
-
-    for (i = 0; i < xsum.length; i++) {
-        xsum[i] = xsum[i] / max;
-        ysum[i] = ysum[i] / max;
-    }
-    Array.getStatistics(xsum, min, max);
-    xmax = max;
-    xmin = min;
-    Array.getStatistics(ysum, min, max);
-    ymax = max;
-    ymin = min;
-    for (i = 0; i < xsum.length; i++) {
-        xsum[i] = xsum[i] + (abs(xmin) - abs(xmax)) / 2;
-        ysum[i] = ysum[i] + (abs(ymin) - abs(ymax)) / 2;
-    }
-    Array.getStatistics(xsum, min, max);
-    xmax = max;
-    Array.getStatistics(ysum, min, max);
-    ymax = max;
-    maxAx = newArray(xmax, ymax);
-    Array.getStatistics(maxAx, min, max);
-    lim = max + max / 10;
-
-    // repeat first point at the end
-    xcsh = Array.concat(xsum, xsum[0]);
-    ycsh = Array.concat(ysum, ysum[0]);
 
     Plot.create("characteristic shape", "", "");
     Plot.setFrameSize(512, 512);
+    Plot.setLimits(-1.1, 1.1, -1.1, 1.1);
     Plot.setColor("black");
     Plot.setLineWidth(2);
     Plot.add("line", xcsh, ycsh);
-    Plot.setLimits(-lim, lim, -lim, lim);
-    Plot.show()
+    Plot.show();
 
-        //----------------------------------------------------------------
-        // f) rose diagram PAROR / SPAROR
-        // -> maxPLPart and  maxdeltapPL
-        // for the sparor rose diagram
-        // -> sparPL and spardeltaPL
-        // classes are deltap, nbinsp, binwp
+    // ============================================================
+    // 10. export to results / log
+    // ============================================================
 
-        // use bins for paror and sparor
-        deltap_binp
-        = Array.concat(deltap, PI); // used for both sparor and paror
-    // find the correct bin and sum the length of segments for PAROR
-    rosedPAR = newArray(nbinsp);
-    for (i = 0; i < maxPLPart.length; i++) {
-        for (j = 0; j < deltap_binp.length - 1; j++) {
-            if (maxdeltapPL[i] >= deltap_binp[j] && maxdeltapPL[i] < deltap_binp[j + 1]) {
-                binposPAR = j;
-            }
-        }
-        rosedPAR[binposPAR] = rosedPAR[binposPAR] + maxPLPart[i];
-    }
-
-    // find the correct bin and sum the length of segments for SPAROR
-    rosedSPA = newArray(nbinsp);
-    for (i = 0; i < sparPL.length; i++) {
-        for (j = 0; j < deltap_binp.length - 1; j++) {
-            if (spardeltaPL[i] >= deltap_binp[j] && spardeltaPL[i] < deltap_binp[j + 1]) {
-                binposSPA = j;
-            }
-        }
-        rosedSPA[binposSPA] = rosedSPA[binposSPA] + sparPL[i];
-    }
-
-    // normalize paror rose to 1
-    Array.getStatistics(rosedPAR, min, max);
-    for (i = 0; i < rosedPAR.length; i++) {
-        rosedPAR[i] = rosedPAR[i] / max;
-    }
-    // normalize sparor rose to 1
-    Array.getStatistics(rosedSPA, min, max);
-    for (i = 0; i < rosedSPA.length; i++) {
-        rosedSPA[i] = rosedSPA[i] / max;
-    }
-    //------------------------------------------------------------------------
-    // PAROR :  plot rose diagram ->convert to x,y coords --------------------
-    // get binscenter
-    bincenterSPAR = Array.copy(deltap_binp); // used for both sparor and paror
-    for (i = 0; i < bincenterSPAR.length; i++) {
-        bincenterSPAR[i] = bincenterSPAR[i] + (binwp / 180 * PI / 2);
-    }
-    // probably discard last entry, but it's not used anyways
-
-    // get coords PAROR
-    xPAR = newArray(rosedPAR.length);
-    yPAR = newArray(rosedPAR.length);
-    for (i = 0; i < rosedPAR.length; i++) {
-        xPAR[i] = rosedPAR[i] * cos(bincenterSPAR[i]);
-        yPAR[i] = rosedPAR[i] * sin(bincenterSPAR[i]);
-    }
-    // get coords SPAROR
-    xSPA = newArray(rosedSPA.length);
-    ySPA = newArray(rosedSPA.length);
-    for (i = 0; i < rosedPAR.length; i++) {
-        xSPA[i] = rosedSPA[i] * cos(bincenterSPAR[i]);
-        ySPA[i] = rosedSPA[i] * sin(bincenterSPAR[i]);
-    }
-    //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    // add zeros and mirro (becuase it's nice) PAROR
-    xp0PAR = newArray(2 * xPAR.length);
-    yp0PAR = newArray(2 * yPAR.length);
-    c = 0;
-    for (i = 0; i < xp0PAR.length; i += 2) { // every 2nd entry
-        xp0PAR[i] = xPAR[c];
-        yp0PAR[i] = yPAR[c];
-        c = c + 1;
-    }
-    xp0mirPAR = Array.copy(xp0PAR);
-    yp0mirPAR = Array.copy(yp0PAR);
-    for (i = 0; i < xp0mirPAR.length; i++) { // every 2nd entry
-        xp0mirPAR[i] = xp0mirPAR[i] * -1;
-        yp0mirPAR[i] = yp0mirPAR[i] * -1;
-    }
-    xp0PAR = Array.concat(xp0PAR, xp0mirPAR);
-    yp0PAR = Array.concat(yp0PAR, yp0mirPAR);
-    //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-
-    // add zeros and mirro (becuase it's nice) SPAROR
-    xp0SPA = newArray(2 * xSPA.length);
-    yp0SPA = newArray(2 * ySPA.length);
-    c = 0;
-    for (i = 0; i < xp0SPA.length; i += 2) { // every 2nd entry
-        xp0SPA[i] = xSPA[c];
-        yp0SPA[i] = ySPA[c];
-        c = c + 1;
-    }
-    xp0mirSPA = Array.copy(xp0SPA);
-    yp0mirSPA = Array.copy(yp0SPA);
-    for (i = 0; i < xp0mirSPA.length; i++) { // every 2nd entry
-        xp0mirSPA[i] = xp0mirSPA[i] * -1;
-        yp0mirSPA[i] = yp0mirSPA[i] * -1;
-    }
-    xp0SPA = Array.concat(xp0SPA, xp0mirSPA);
-    yp0SPA = Array.concat(yp0SPA, yp0mirSPA);
-
-    //-------------------------------------------------------------------
-    // plot PAROR
-    Plot.create("PAROR rose diagram (length weighted)", "", "");
-    Plot.setFrameSize(512, 512);
-    Plot.setLimits(-1, 1, -1, 1);
-    Plot.setColor("black");
-    Plot.setLineWidth(2);
-    Plot.add("line", xp0PAR, yp0PAR);
-    Plot.setXYLabels("", "");
-    Plot.setFormatFlags("0");
-    Plot.setFontSize(0.0);
-    Plot.setAxisLabelSize(12.0, "plain");
-    Plot.add("line", az_x, az_y);
-    Plot.show()
-
-        //-------------------------------------------------------------------
-        // plot SPAROR
-        Plot.create("SPAROR rose diagram (length weighted)", "", "");
-    Plot.setFrameSize(512, 512);
-    Plot.setLimits(-1, 1, -1, 1);
-    Plot.setColor("black");
-    Plot.setLineWidth(2);
-    Plot.add("line", xp0SPA, yp0SPA);
-    Plot.setXYLabels("", "");
-    Plot.setFormatFlags("0");
-    Plot.setFontSize(0.0);
-    Plot.setAxisLabelSize(12.0, "plain");
-    Plot.add("line", az_x, az_y);
-    Plot.show()
-
-        //-------------------------------------------------------------------
-        // TODO compute b/a, assymmetry etc
-
-        // eigenvalues
-        // eigenvalues surfor
-        evarray_surfor
-        = eigenthings(bincenter, rosed);
-    // Array.print(evarray_surfor);
-    //  omega (angle of largest ev), evx, evy, eval1, eval2
-    print("------surfor rose diagram stats------");
-    print("direction of largest eigenvalue: " + evarray_surfor[0] * 180 / PI);
-    print("eigenvalues raw:" + evarray_surfor[3] + " / " + evarray_surfor[4]);
-    print("-------------------------------------");
-
-    // eigenvalues paror
-    bincenterSPAR60 = Array.slice(bincenterSPAR, 0, bincenterSPAR.length - 1);
-
-    evarray_paror = eigenthings(bincenterSPAR60, rosedPAR);
-    // Array.print(evarray_paror);
-    //  omega (angle of largest ev), evx, evy, eval1, eval2
-    print("------paror rose diagram stats------");
-    print("direction of largest eigenvalue: " + evarray_paror[0] * 180 / PI);
-    print("eigenvalues raw:" + evarray_paror[3] + " / " + evarray_paror[4]);
-    print("-------------------------------------");
-
-    // eigenvalues sparor
-    evarray_sparor = eigenthings(bincenterSPAR60, rosedSPA);
-    // Array.print(evarray_sparor);
-    //  omega (angle of largest ev), evx, evy, eval1, eval2
-    print("------sparor rose diagram stats------");
-    print("direction of largest eigenvalue: " + evarray_sparor[0] * 180 / PI);
-    print("eigenvalues raw:" + evarray_sparor[3] + " / " + evarray_sparor[4]);
-    print("-------------------------------------");
-
-    //-------------------------------------------------------------------
-
-    // write output to results
     run("Clear Results");
-    //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    // surfor pf
-    for (i = 0; i < deltas_plot.length; i++) {
-        setResult("pAngle_surf", i, deltas_plot[i]); // angle increaments used for projection
-        setResult("pLength_surf", i, xproj_plot[i]); // relative total proj. length
+
+    for (j = 0; j < deltas_plot.length; j++) {
+        setResult("pAngle_surf", j, deltas_plot[j]);
+        setResult("pLength_surf", j, xproj_plot[j]);
     }
-    //- - cshape
-    for (i = 0; i < xcsh.length; i++) {
-        setResult("cShape_x", i, xcsh[i]); // characteristic shape
-        setResult("cShape_y", i, ycsh[i]); // characteristic shape
+
+    for (j = 0; j < deltap_plot.length; j++) {
+        setResult("pAngle_par", j, deltap_plot[j]);
+        setResult("pLength_par", j, paror_plot[j]);
     }
-    //- - x,y cords incl. empty lines
-    for (i = 0; i < xp0.length; i++) {
-        setResult("rose_x_surf", i, xp0[i]); // x cords of rose diagram
-        setResult("rose_y_surf", i, yp0[i]); // y coords of rose diagram
+
+    for (j = 0; j < xcsh.length; j++) {
+        setResult("cShape_x", j, xcsh[j]);
+        setResult("cShape_y", j, ycsh[j]);
     }
-    //- - azi, rho incl. empty lines
-    for (i = 0; i < xp0.length; i++) {
-        setResult("azi_surf", i, atan2(yp0[i], xp0[i]) * 180 / PI); // bin centers for rose diagram
-        setResult("rho_surf", i, sqrt(pow(xp0[i], 2) + pow(yp0[i], 2))); // binpopulation for rose diagram
+
+    exportRose("surf", xp0, yp0);
+    exportRose("par", xp0PAR, yp0PAR);
+    exportRose("spa", xp0SPA, yp0SPA);
+
+    // Histogram entries without the drawing-origin separators.
+    for (j = 0; j < nbins; j++) {
+        setResult("binCenter_surf_deg", j, (j + 0.5) * 180 / nbins);
+        setResult("binWeight_surf", j, histSUR[j]);
+        setResult("binRelative_surf", j, rosed[j]);
     }
-    //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    // paror pf
-    for (i = 0; i < deltap_plot.length; i++) {
-        setResult("pAngle_par", i, deltap_plot[i]); // angle increaments used for projection
-        setResult("pLength_par", i, paror_plot[i]); // relative total proj. length
+
+    for (j = 0; j < nbinsp; j++) {
+        setResult(
+            "binCenter_par_spa_deg", j,
+            (j + 0.5) * 180 / nbinsp
+        );
+        setResult("binWeight_par", j, histPAR[j]);
+        setResult("binRelative_par", j, rosedPAR[j]);
+        setResult("binWeight_spa", j, histSPA[j]);
+        setResult("binRelative_spa", j, rosedSPA[j]);
     }
-    //- - x,y cords incl. empty lines
-    for (i = 0; i < xp0PAR.length; i++) {
-        setResult("rose_x_par", i, xp0PAR[i]); // x cords of rose diagram
-        setResult("rose_y_par", i, yp0PAR[i]); // y coords of rose diagram
+
+    // Particle direction in corrected analysis coordinates.
+    for (j = 0; j < nAxes; j++) {
+        setResult("axis_par_deg", j, maxdeltapPL[j] * 180 / PI);
+        setResult("axisWeight_par", j, maxPLPart[j]);
+        setResult("axis_spa_deg", j, spardeltaPL[j] * 180 / PI);
+        setResult("axisWeight_spa", j, sparPL[j]);
     }
-    //- - azi, rho incl. empty lines
-    for (i = 0; i < xp0PAR.length; i++) {
-        setResult("azi_par", i, atan2(yp0PAR[i], xp0PAR[i]) * 180 / PI); // x cords of rose diagram
-        setResult("rho_par", i, sqrt(pow(xp0PAR[i], 2) + pow(yp0PAR[i], 2))); // y coords of rose diagram
-    }
-    //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    //- - x,y cords incl. empty lines
-    for (i = 0; i < xp0SPA.length; i++) {
-        setResult("rose_x_spa", i, xp0SPA[i]); // x cords of rose diagram
-        setResult("rose_y_spa", i, yp0SPA[i]); // y coords of rose diagram
-    }
-    //- - azi, rho incl. empty lines
-    for (i = 0; i < xp0PAR.length; i++) {
-        setResult("azi_spa", i, atan2(yp0SPA[i], xp0SPA[i]) * 180 / PI); // x cords of rose diagram
-        setResult("rho_spa", i, sqrt(pow(xp0SPA[i], 2) + pow(yp0SPA[i], 2))); // y coords of rose diagram
-    }
-    //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+    exportAxialStats(0, "SURFOR", ciSUR);
+    exportAxialStats(1, "PAROR", ciPAR);
+    exportAxialStats(2, "SPAROR", ciSPA);
+
+    // All data has now been written and the table has its final height.
+    // Clear only unused trailing cells; preserve all actual data,
+    // including legitimate zeros and internal zero placeholders.
+    outputRows = nResults;
+
+    clearResultsTail(
+        "pAngle_surf,pLength_surf",
+        deltas_plot.length, outputRows
+    );
+
+    clearResultsTail(
+        "pAngle_par,pLength_par",
+        deltap_plot.length, outputRows
+    );
+
+    clearResultsTail("cShape_x", xcsh.length, outputRows);
+    clearResultsTail("cShape_y", ycsh.length, outputRows);
+
+    clearResultsTail(
+        "rose_x_surf,rose_y_surf,rho_surf,azi_surf",
+        xp0.length, outputRows
+    );
+
+    clearResultsTail(
+        "rose_x_par,rose_y_par,rho_par,azi_par",
+        xp0PAR.length, outputRows
+    );
+
+    clearResultsTail(
+        "rose_x_spa,rose_y_spa,rho_spa,azi_spa",
+        xp0SPA.length, outputRows
+    );
+
+    clearResultsTail(
+        "binCenter_surf_deg,binWeight_surf,binRelative_surf",
+        nbins, outputRows
+    );
+
+    clearResultsTail(
+        "binCenter_par_spa_deg,binWeight_par,binRelative_par," +
+        "binWeight_spa,binRelative_spa",
+        nbinsp, outputRows
+    );
+
+    clearResultsTail(
+        "axis_par_deg,axisWeight_par,axis_spa_deg,axisWeight_spa",
+        nAxes, outputRows
+    );
+
+    clearResultsTail(
+        "Stat_method,Stat_particles,Stat_R," +
+        "Stat_lambda_min,Stat_lambda_max,Stat_mean_deg," +
+        "Stat_CI95_halfwidth_deg,Stat_SE_deg",
+        3, outputRows
+    );
+
+    // Direct geometric symmetry of the characteristic shape.
+    // 256 = raster resolution; use 512 to check convergence.
+    // using something larger, things become quite slow
+    exportCShapeReflectionAsymmetry(xcsh, ycsh, 256);
 
     updateResults();
     selectWindow("Results");
 
-    function eigenthings(azi, rho)
-    {
-        // compute eigenvectors/values
-        // returns an array with omega (angle of largest ev), evx, evy, eval1, eval2
-        // compute components
-        // a11:     sum(cos^2azi)
-        // a12=a21: sum(sin(azi)*cos(azi)
-        // a22:     sum(sin^2azi)
-        // and since we have weighted data, multiply by factor rho
-        a11 = 0;
-        a12 = 0;
-        a22 = 0;
-        for (i = 0; i < azi.length; i++) {
-            a11 = (rho[i] * pow(cos(azi[i]), 2)) + a11;
-            a12 = (rho[i] * sin(azi[i]) * cos(azi[i])) + a12;
-            a22 = rho[i] * pow(sin(azi[i]), 2) + a22;
-        }
-        p = (a11 + a22) / 2;
-        D = sqrt((pow(p, 2) - (a11 * a22) + pow(a12, 2)));
-        lambda1 = p + D;
-        lambda2 = p - D;
-        // angle of largest
-        omega = atan2(a12, a11 - lambda2);
-        if (omega < 0) {
-            omega = omega + PI;
-        }
-        if (omega > PI) {
-            omega = omega - PI;
-        }
-        vec1x = cos(omega);
-        vec1y = sin(omega);
-        results = newArray(omega, vec1x, vec1y, lambda1, lambda2);
-        return results;
+
+    print("");
+    print("Done.");
+}
+
+
+// ================================================================
+// functions
+// ================================================================
+
+function checkedHalfCircleBins(widthDegrees) {
+
+    if (isNaN(widthDegrees) ||
+        widthDegrees <= 0 ||
+        widthDegrees > 180)
+        exit("Angular width must be greater than 0 and at most 180 degrees.");
+
+    count = 180 / widthDegrees;
+    roundedCount = round(count);
+
+    if (abs(count - roundedCount) > 1e-8)
+        exit("Angular width must divide 180 degrees evenly.");
+
+    return roundedCount;
+}
+
+
+function wrapAxial(angle) {
+    wrapped = angle - PI * floor(angle / PI);
+    return wrapped;
+}
+
+
+function axialBin(angle, numberOfBins) {
+
+    wrapped = wrapAxial(angle);
+    index = floor(wrapped * numberOfBins / PI);
+
+    if (index < 0)
+        index = 0;
+
+    if (index >= numberOfBins)
+        index = numberOfBins - 1;
+
+    return index;
+}
+
+
+function projectionWidth(x, y, angle) {
+
+    ca = cos(angle);
+    sa = sin(angle);
+
+    value = ca * x[0] + sa * y[0];
+    minimum = value;
+    maximum = value;
+
+    for (k = 1; k < x.length; k++) {
+
+        value = ca * x[k] + sa * y[k];
+
+        if (value < minimum)
+            minimum = value;
+
+        if (value > maximum)
+            maximum = value;
+    }
+
+    width = maximum - minimum;
+    return width;
+}
+
+
+function normalizePeak(values, description) {
+
+    Array.getStatistics(values, minimum, maximum);
+
+    if (isNaN(maximum) || maximum <= 0)
+        exit("Cannot normalize " + description + ": no positive maximum.");
+
+    normalized = Array.copy(values);
+
+    for (k = 0; k < normalized.length; k++)
+        normalized[k] = normalized[k] / maximum;
+
+    return normalized;
+}
+
+
+function roseCoordinates(histogram, component) {
+
+    numberOfBins = histogram.length;
+
+    // Origin -> endpoint -> origin for each spoke, then its opposite.
+    coordinates = newArray(4 * numberOfBins + 1);
+
+    for (b = 0; b < numberOfBins; b++) {
+
+        angle = (b + 0.5) * PI / numberOfBins;
+
+        if (component == 0)
+            value = histogram[b] * cos(angle);
+        else
+            value = histogram[b] * sin(angle);
+
+        coordinates[2 * b + 1] = value;
+        coordinates[2 * numberOfBins + 2 * b + 1] = -value;
+    }
+
+    return coordinates;
+}
+
+
+function showRose(title, roseX, roseY, stats) {
+
+    circleX = newArray(361);
+    circleY = newArray(361);
+
+    for (k = 0; k <= 360; k++) {
+        circleX[k] = cos(k * PI / 180);
+        circleY[k] = sin(k * PI / 180);
+    }
+
+    Plot.create(title, "", "");
+    Plot.setFrameSize(512, 512);
+    Plot.setLimits(-1.12, 1.12, -1.12, 1.12);
+    Plot.setColor("black");
+    Plot.setLineWidth(2);
+    Plot.add("line", roseX, roseY);
+    Plot.add("line", circleX, circleY);
+
+    addAxialCIToPlot(stats);
+    Plot.show();
+}
+
+
+function exportRose(suffix, roseX, roseY) {
+
+    for (k = 0; k < roseX.length; k++) {
+
+        radius = sqrt(
+            roseX[k] * roseX[k] +
+            roseY[k] * roseY[k]
+        );
+
+        // Origin separators have no defined angle.
+        // Export zero as the pipeline-compatible placeholder.
+        azimuth = 0;
+
+        if (radius > 0)
+            azimuth = atan2(roseY[k], roseX[k]) * 180 / PI;
+
+        setResult("rose_x_" + suffix, k, roseX[k]);
+        setResult("rose_y_" + suffix, k, roseY[k]);
+        setResult("rho_" + suffix, k, radius);
+        setResult("azi_" + suffix, k, azimuth);
     }
 }
+
+
+
+/*
+one independent observation per particle for PAROR and SPAROR.
+Store an array-valued function result before returning it.
+*/
+
+function axialObservationCI(angles, weights) {
+
+    if (angles.length != weights.length)
+        exit("Direction and weight arrays must have equal lengths.");
+
+    obsC = newArray(angles.length);
+    obsS = newArray(angles.length);
+    obsW = newArray(angles.length);
+
+    for (j = 0; j < angles.length; j++) {
+
+        if (isNaN(weights[j]) || weights[j] < 0)
+            exit("Direction weights must be nonnegative and not NaN.");
+
+        if (isNaN(angles[j]))
+            exit("A direction angle is invalid.");
+
+        obsC[j] = weights[j] * cos(2 * angles[j]);
+        obsS[j] = weights[j] * sin(2 * angles[j]);
+        obsW[j] = weights[j];
+    }
+
+    observationStats = axialClusterCI(obsC, obsS, obsW);
+    return observationStats;
+}
+
+
+/*
+Particle-clustered delta-method approximation.
+
+Returns:
+  [meanAngle, R, halfWidth95, SE, positiveWeightParticleCount]
+
+meanAngle = -1: undefined mean.
+halfWidth95 = -1: no usable local interval.
+*/
+function axialClusterCI(clusterC, clusterS, clusterW) {
+
+    if (clusterC.length != clusterW.length ||
+        clusterS.length != clusterW.length)
+        exit("Cluster arrays must have equal lengths.");
+
+    totalC = 0;
+    totalS = 0;
+    totalW = 0;
+    m = 0;
+
+    for (j = 0; j < clusterW.length; j++) {
+
+        if (clusterW[j] > 0) {
+            totalC = totalC + clusterC[j];
+            totalS = totalS + clusterS[j];
+            totalW = totalW + clusterW[j];
+            m++;
+        }
+    }
+
+    if (totalW <= 0) {
+        statsOut = newArray(-1, 0, -1, -1, m);
+        return statsOut;
+    }
+
+    magnitude = sqrt(totalC * totalC + totalS * totalS);
+    R = magnitude / totalW;
+
+    if (R > 1)
+        R = 1;
+
+    if (R <= 1e-12) {
+        statsOut = newArray(-1, R, -1, -1, m);
+        return statsOut;
+    }
+
+    meanAngle = wrapAxial(0.5 * atan2(totalS, totalC));
+
+    if (m < 2) {
+        statsOut = newArray(meanAngle, R, -1, -1, m);
+        return statsOut;
+    }
+
+    sumQ2 = 0;
+
+    for (j = 0; j < clusterW.length; j++) {
+
+        if (clusterW[j] > 0) {
+
+            q = clusterS[j] * cos(2 * meanAngle) -
+                clusterC[j] * sin(2 * meanAngle);
+
+            sumQ2 = sumQ2 + q * q;
+        }
+    }
+
+    SE = sqrt((m / (m - 1)) * sumQ2) / (2 * magnitude);
+    halfWidth = 1.95996398454 * SE;
+
+    if (halfWidth >= PI / 2) {
+        statsOut = newArray(meanAngle, R, -1, SE, m);
+        return statsOut;
+    }
+
+    statsOut = newArray(meanAngle, R, halfWidth, SE, m);
+    return statsOut;
+}
+
+
+function printAxialCI(label, stats) {
+
+    print("");
+    print("------ " + label + ": unbinned axial statistics ------");
+    print("Positive-weight particles: " + d2s(stats[4], 0));
+    print("Axial resultant length R: " + d2s(stats[1], 6));
+
+    if (stats[4] > 0) {
+        print(
+            "Normalized minimum eigenvalue: " +
+            d2s(0.5 * (1 - stats[1]), 6)
+        );
+        print(
+            "Normalized maximum eigenvalue: " +
+            d2s(0.5 * (1 + stats[1]), 6)
+        );
+    }
+
+    if (stats[0] < 0) {
+        print("Mean axis undefined; no confidence interval.");
+    } else {
+
+        print("Mean axis: " + d2s(stats[0] * 180 / PI, 3) + " deg");
+
+        if (stats[2] < 0) {
+            print("No usable local 95% confidence interval.");
+        } else {
+            print(
+                "Approximate 95% CI: mean +/- " +
+                d2s(stats[2] * 180 / PI, 3) +
+                " deg, modulo 180 deg"
+            );
+        }
+    }
+
+    print("CI assumes independent particles.");
+
+    if (stats[4] < 30)
+        print(
+            "Caution: few particles; the large-sample approximation " +
+            "may be inaccurate."
+        );
+
+    print(
+        "Small resultant length, multimodal distribution, and unequal " +
+        "weights make the interval unreliable!"
+    );
+}
+
+
+function exportAxialStats(row, label, stats) {
+
+    // Export placeholders only; the underlying statistics and
+    // plots are unchanged. Zero does not imply a defined estimate.
+    meanDegrees = 0;
+    halfWidthDegrees = 0;
+    seDegrees = 0;
+    lambdaMin = 0;
+    lambdaMax = 0;
+
+    if (stats[0] >= 0)
+        meanDegrees = stats[0] * 180 / PI;
+
+    if (stats[2] >= 0)
+        halfWidthDegrees = stats[2] * 180 / PI;
+
+    if (stats[3] >= 0)
+        seDegrees = stats[3] * 180 / PI;
+
+    if (stats[4] > 0) {
+        lambdaMin = 0.5 * (1 - stats[1]);
+        lambdaMax = 0.5 * (1 + stats[1]);
+    }
+
+    setResult("Stat_method", row, label);
+    setResult("Stat_particles", row, stats[4]);
+    setResult("Stat_R", row, stats[1]);
+    setResult("Stat_lambda_min", row, lambdaMin);
+    setResult("Stat_lambda_max", row, lambdaMax);
+    setResult("Stat_mean_deg", row, meanDegrees);
+    setResult("Stat_CI95_halfwidth_deg", row, halfWidthDegrees);
+    setResult("Stat_SE_deg", row, seDegrees);
+}
+
+
+
+function addAxialCIToPlot(stats) {  
+
+    Plot.setLimits(-1.12, 1.12, -1.12, 1.12);
+
+    if (stats[0] >= 0) {
+
+        meanAngle = stats[0];
+
+        markerX = newArray(2);
+        markerY = newArray(2);
+
+        markerX[0] = cos(meanAngle);
+        markerY[0] = sin(meanAngle);
+        markerX[1] = -markerX[0];
+        markerY[1] = -markerY[0];
+
+        Plot.setColor("red");
+        Plot.setLineWidth(3);
+        Plot.add("circles", markerX, markerY);
+
+        if (stats[2] >= 0) {
+
+            halfWidth = stats[2];
+            nArcPoints = 101;
+            arcRadius = 1.04;
+
+            arcX = newArray(nArcPoints);
+            arcY = newArray(nArcPoints);
+
+            for (side = 0; side < 2; side++) {
+
+                for (p = 0; p < nArcPoints; p++) {
+
+                    angle = meanAngle - halfWidth +
+                        2 * halfWidth * p / (nArcPoints - 1) +
+                        side * PI;
+
+                    arcX[p] = arcRadius * cos(angle);
+                    arcY[p] = arcRadius * sin(angle);
+                }
+
+                Plot.add("line", arcX, arcY);
+            }
+        }
+    }
+
+    Plot.setColor("black");
+    Plot.setLineWidth(2);
+}
+
+function exportCShapeReflectionAsymmetry(x, y, resolution) {
+
+    n = x.length;
+
+    if (n < 3 || y.length != n)
+        exit("cShape symmetry requires matching polygon coordinate arrays.");
+
+    for (i = 0; i < n; i++) {
+        if (isNaN(x[i]) || isNaN(y[i]))
+            exit("cShape polygon contains invalid coordinates.");
+    }
+
+    resolution = round(resolution);
+
+    if (resolution < 64)
+        exit("Use a cShape symmetry resolution of at least 64.");
+
+    // ---------------------------------------------------------
+    // Area centroid of the polygon.
+    // Works with either clockwise or counterclockwise vertices.
+    // ---------------------------------------------------------
+    twiceArea = 0;
+    centroidX = 0;
+    centroidY = 0;
+
+    for (i = 0; i < n; i++) {
+
+        j = (i + 1) % n;
+
+        cross = x[i] * y[j] - x[j] * y[i];
+
+        twiceArea += cross;
+        centroidX += (x[i] + x[j]) * cross;
+        centroidY += (y[i] + y[j]) * cross;
+    }
+
+    if (twiceArea == 0)
+        exit("cShape polygon has zero signed area.");
+
+    centroidX /= 3 * twiceArea;
+    centroidY /= 3 * twiceArea;
+
+    // ---------------------------------------------------------
+    // Scale to a square grid containing the shape and all its
+    // reflections about axes through the centroid.
+    // ---------------------------------------------------------
+    radius = 0;
+
+    for (i = 0; i < n; i++) {
+
+        dx = x[i] - centroidX;
+        dy = y[i] - centroidY;
+
+        distance = sqrt(dx * dx + dy * dy);
+
+        if (distance > radius)
+            radius = distance;
+    }
+
+    if (radius == 0)
+        exit("cShape polygon has zero extent.");
+
+    pixelSize = 2 * radius / (resolution - 4);
+    halfGrid = resolution / 2;
+
+    gx = newArray(n);
+    gy = newArray(n);
+
+    for (i = 0; i < n; i++) {
+        gx[i] = (x[i] - centroidX) / pixelSize;
+        gy[i] = (y[i] - centroidY) / pixelSize;
+    }
+
+    // ---------------------------------------------------------
+    // Rasterize by scanline intersections.
+    // Coordinates retain the input convention: x right, y up.
+    // No ImageJ image or ROI is created.
+    // ---------------------------------------------------------
+    mask = newArray(resolution * resolution);
+    insidePixels = newArray(resolution * resolution);
+    insideCount = 0;
+
+    for (row = 0; row < resolution; row++) {
+
+        scanY = row + 0.5 - halfGrid;
+
+        intersections = newArray(n);
+
+        // Unused entries sort after all actual intersections.
+        for (i = 0; i < n; i++)
+            intersections[i] = 1e30;
+
+        crossingCount = 0;
+
+        for (i = 0; i < n; i++) {
+
+            j = (i + 1) % n;
+
+            // Half-open rule avoids counting a vertex twice.
+            crosses = 0;
+
+            if (gy[i] <= scanY && gy[j] > scanY)
+                crosses = 1;
+
+            if (gy[j] <= scanY && gy[i] > scanY)
+                crosses = 1;
+
+            if (crosses) {
+
+                intersections[crossingCount] =
+                    gx[i] + (scanY - gy[i])
+                    * (gx[j] - gx[i]) / (gy[j] - gy[i]);
+
+                crossingCount++;
+            }
+        }
+
+        if (crossingCount % 2 != 0)
+            exit("Could not rasterize cShape polygon.");
+
+        Array.sort(intersections);
+
+        for (p = 0; p < crossingCount; p += 2) {
+
+            leftEdge = intersections[p] + halfGrid - 0.5;
+            rightEdge = intersections[p + 1] + halfGrid - 0.5;
+
+            firstCol = -floor(-leftEdge);
+            lastCol = -floor(-rightEdge) - 1;
+
+            if (firstCol < 0)
+                firstCol = 0;
+
+            if (lastCol >= resolution)
+                lastCol = resolution - 1;
+
+            for (col = firstCol; col <= lastCol; col++) {
+
+                index = row * resolution + col;
+
+                if (mask[index] == 0) {
+                    mask[index] = 1;
+                    insidePixels[insideCount] = index;
+                    insideCount++;
+                }
+            }
+        }
+    }
+
+    if (insideCount == 0)
+        exit("Rasterized cShape is empty; increase resolution.");
+
+    // ---------------------------------------------------------
+    // Coarse search over 90 degrees.
+    // This uses the central symmetry of the constructed cShape:
+    // perpendicular reflection axes are equivalent.
+    // ---------------------------------------------------------
+    bestScore = 2;
+    bestAxis = 0;
+
+    for (a = 0; a < 90; a++) {
+
+        score = cShapeRasterReflectionScore(
+            mask, insidePixels, insideCount, resolution, a
+        );
+
+        if (score < bestScore) {
+            bestScore = score;
+            bestAxis = a;
+        }
+    }
+
+    // Refine around the best coarse axis in 0.1-degree steps.
+    coarseAxis = bestAxis;
+
+    for (s = -10; s <= 10; s++) {
+
+        angle = coarseAxis + s * 0.1;
+        angle = ((angle % 90) + 90) % 90;
+
+        score = cShapeRasterReflectionScore(
+            mask, insidePixels, insideCount, resolution, angle
+        );
+
+        if (score < bestScore) {
+            bestScore = score;
+            bestAxis = angle;
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Export summary values to row 0.
+    // ---------------------------------------------------------
+    //scoreColumn = "cShape_ortho_asymmetry";
+    //axisColumn = "cShape_mirror_axis_deg";
+
+    //setResult(scoreColumn, 0, bestScore);
+    //setResult(axisColumn, 0, bestAxis);
+
+    //outputRows = nResults;
+
+    //for (r = 1; r < outputRows; r++) {
+    //    setResult(scoreColumn, r, "");
+    //    setResult(axisColumn, r, "");
+    //}
+    // just write to the log
+    
+    print("");
+    print("cShape geometric reflection symmetry");
+    print("Minimum area mismatch: " + d2s(bestScore, 6));
+    print("Nonoverlapping area: " + d2s(100 * bestScore, 3) + "%");
+    print("Best mirror-axis pair: "
+        + d2s(bestAxis, 2) + " / "
+        + d2s(bestAxis + 90, 2) + " deg");
+    print("Raster resolution: "
+        + resolution + " x " + resolution);
+    print("Axis search: 1 deg coarse; 0.1 deg local refinement.");
+
+    //updateResults();
+}
+
+
+function cShapeRasterReflectionScore(
+    mask, insidePixels, insideCount, resolution, angleDeg
+) {
+
+    halfGrid = resolution / 2;
+
+    // Reflection about an axis at angle phi:
+    // x' = cos(2phi)*x + sin(2phi)*y
+    // y' = sin(2phi)*x - cos(2phi)*y
+    twiceAngle = 2 * angleDeg * PI / 180;
+
+    c = cos(twiceAngle);
+    s = sin(twiceAngle);
+
+    outsideCount = 0;
+
+    for (q = 0; q < insideCount; q++) {
+
+        index = insidePixels[q];
+
+        row = floor(index / resolution);
+        col = index - row * resolution;
+
+        px = col + 0.5 - halfGrid;
+        py = row + 0.5 - halfGrid;
+
+        reflectedX = c * px + s * py;
+        reflectedY = s * px - c * py;
+
+        reflectedCol = floor(reflectedX + halfGrid);
+        reflectedRow = floor(reflectedY + halfGrid);
+
+        if (reflectedCol < 0 || reflectedCol >= resolution ||
+            reflectedRow < 0 || reflectedRow >= resolution) {
+
+            outsideCount++;
+
+        } else {
+
+            reflectedIndex =
+                reflectedRow * resolution + reflectedCol;
+
+            if (mask[reflectedIndex] == 0)
+                outsideCount++;
+        }
+    }
+
+    return outsideCount / insideCount;
+}
+
+
+function clearResultsTail(columnList, firstUnusedRow, totalRows) {
+
+    columnNames = split(columnList, ",");
+
+    for (columnIndex = 0; columnIndex < columnNames.length; columnIndex++) {
+
+        columnName = columnNames[columnIndex];
+
+        for (tailRow = firstUnusedRow; tailRow < totalRows; tailRow++)
+            setResult(columnName, tailRow, "");
+    }
+}
+
+
+function stopSparfor(workID, sourceID, message) {
+
+    selectImage(workID);
+    close();
+
+    selectImage(sourceID);
+    setBatchMode(false);
+
+    exit(message);
+}
+
+
+
+
+
