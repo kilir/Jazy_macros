@@ -128,6 +128,8 @@ macro "sparfor [S]" {
         "Binary mask without threshold: particles are white",
         true
     );
+    Dialog.addCheckbox("Show mean and 95% CI markers", true);
+    
     Dialog.show();
 
     codist = Dialog.getNumber();
@@ -136,7 +138,9 @@ macro "sparfor [S]" {
     minAreaPixels = Dialog.getNumber();
     excludeEdges = Dialog.getCheckbox();
     whiteParticles = Dialog.getCheckbox();
-
+    showMeanAndCI = Dialog.getCheckbox();
+    
+    
     if (isNaN(codist) || codist <= 0)
         exit("Outline interpolation interval must be positive.");
 
@@ -227,7 +231,7 @@ macro "sparfor [S]" {
             );
     }
 
-    print("");
+    print("------------------------------------");
     print("SURFOR / PAROR / SPAROR");
     print("Source: " + sourceTitle);
     print("Detected particles: " + nPart);
@@ -454,9 +458,9 @@ macro "sparfor [S]" {
     ciPAR = axialObservationCI(maxdeltapPL, maxPLPart);
     ciSPA = axialObservationCI(spardeltaPL, sparPL);
 
-    printAxialCI("SURFOR", ciSUR);
-    printAxialCI("PAROR", ciPAR);
-    printAxialCI("SPAROR", ciSPA);
+    printAxialCI("surfaces", ciSUR);
+    printAxialCI("particles, longest axes", ciPAR);
+    printAxialCI("particles, perp. shortest axes", ciSPA);
 
     // ============================================================
     // 6. PAROR / SPAROR histograms
@@ -725,11 +729,30 @@ macro "sparfor [S]" {
         3, outputRows
     );
 
+    //-------------------------------------------------------
     // Direct geometric symmetry of the characteristic shape.
     // 256 = raster resolution; use 512 to check convergence.
     // using something larger, things become quite slow
     exportCShapeReflectionAsymmetry(xcsh, ycsh, 256);
 
+    //-------------------------------------------------------
+    // add info on the projection function
+    
+    exportProjectionExtrema(
+        xproj_plot,
+        deltas_plot,
+        "SURFOR"
+    );
+
+    exportProjectionExtrema(
+        paror_plot,
+        deltap_plot,
+        "PAROR"
+    );
+    
+    
+    
+    
     updateResults();
     selectWindow("Results");
 
@@ -864,7 +887,9 @@ function showRose(title, roseX, roseY, stats) {
     Plot.add("line", roseX, roseY);
     Plot.add("line", circleX, circleY);
 
+    if (showMeanAndCI) {
     addAxialCIToPlot(stats);
+    }
     Plot.show();
 }
 
@@ -1007,7 +1032,7 @@ function axialClusterCI(clusterC, clusterS, clusterW) {
 
 function printAxialCI(label, stats) {
 
-    print("");
+    print("------------------------------------");
     print("------ " + label + ": unbinned axial statistics ------");
     print("Positive-weight particles: " + d2s(stats[4], 0));
     print("Axial resultant length R: " + d2s(stats[1], 6));
@@ -1334,21 +1359,20 @@ function exportCShapeReflectionAsymmetry(x, y, resolution) {
     // ---------------------------------------------------------
     // Export summary values to row 0.
     // ---------------------------------------------------------
-    //scoreColumn = "cShape_ortho_asymmetry";
+    scoreColumn = "cShape_ortho_asymmetry";
     //axisColumn = "cShape_mirror_axis_deg";
 
-    //setResult(scoreColumn, 0, bestScore);
+    setResult(scoreColumn, 0, bestScore);
     //setResult(axisColumn, 0, bestAxis);
+    outputRows = nResults;
 
-    //outputRows = nResults;
-
-    //for (r = 1; r < outputRows; r++) {
-    //    setResult(scoreColumn, r, "");
-    //    setResult(axisColumn, r, "");
-    //}
+    for (r = 1; r < outputRows; r++) {
+        setResult(scoreColumn, r, "");
+        //setResult(axisColumn, r, "");
+    }
     // just write to the log
     
-    print("");
+    print("------------------------------------");
     print("cShape geometric reflection symmetry");
     print("Minimum area mismatch: " + d2s(bestScore, 6));
     print("Nonoverlapping area: " + d2s(100 * bestScore, 3) + "%");
@@ -1358,6 +1382,7 @@ function exportCShapeReflectionAsymmetry(x, y, resolution) {
     print("Raster resolution: "
         + resolution + " x " + resolution);
     print("Axis search: 1 deg coarse; 0.1 deg local refinement.");
+    print("------------------------------------");
 
     //updateResults();
 }
@@ -1412,6 +1437,71 @@ function cShapeRasterReflectionScore(
 
     return outsideCount / insideCount;
 }
+
+function exportProjectionExtrema(lengths, anglesDeg, prefix) {
+
+    n = lengths.length;
+
+    if (n == 0 || anglesDeg.length != n)
+        exit(prefix + ": projection lengths and angles must have matching, nonempty arrays.");
+
+    minLength = lengths[0];
+    maxLength = lengths[0];
+    minAngle = anglesDeg[0];
+    maxAngle = anglesDeg[0];
+
+    for (i = 0; i < n; i++) {
+
+        if (isNaN(lengths[i]) || isNaN(anglesDeg[i]))
+            exit(prefix + ": invalid projection length or angle.");
+
+        if (lengths[i] < minLength) {
+            minLength = lengths[i];
+            minAngle = anglesDeg[i];
+        }
+
+        if (lengths[i] > maxLength) {
+            maxLength = lengths[i];
+            maxAngle = anglesDeg[i];
+        }
+    }
+
+    // Log window
+    print("------------------------------------");
+    // Log window
+    print(prefix + " minimum projection length: " + d2s(minLength, 6) + " at: " + d2s(minAngle, 3) + " deg");
+    print(prefix + " maximum projection length: " + d2s(maxLength, 6) + " at: " + d2s(maxAngle, 3) + " deg");
+
+    print("------------------------------------");
+
+    // Results table: summary values in row 0
+    minLengthCol = prefix + "_projection_min";
+    minAngleCol = prefix + "_projection_min_deg";
+    maxLengthCol = prefix + "_projection_max";
+    maxAngleCol = prefix + "_projection_max_deg";
+
+    setResult(minLengthCol, 0, minLength);
+    setResult(minAngleCol, 0, minAngle);
+    setResult(maxLengthCol, 0, maxLength);
+    setResult(maxAngleCol, 0, maxAngle);
+
+    // Leave remaining rows blank in these summary columns.
+    outputRows = nResults;
+
+    for (r = 1; r < outputRows; r++) {
+        setResult(minLengthCol, r, "");
+        setResult(minAngleCol, r, "");
+        setResult(maxLengthCol, r, "");
+        setResult(maxAngleCol, r, "");
+    }
+
+    updateResults();
+}
+
+
+
+
+
 
 
 function clearResultsTail(columnList, firstUnusedRow, totalRows) {
